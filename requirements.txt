@@ -1,0 +1,7 @@
+pymilvus>=3.0.1
+PyMuPDF>=1.27.0
+sentence-transformers>=3.0.0
+numpy>=1.26
+openai>=1.40.0
+gradio>=5.0
+pytest>=8.0
