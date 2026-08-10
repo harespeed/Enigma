@@ -18,27 +18,28 @@ from .parse import Line
 _WS_RE = re.compile(r"\s+")
 
 
-def _norm(s: str) -> str:
+def norm_text(s: str) -> str:
+    """NFKC 归一化 + 去空白 + 小写（检索/比对统一口径）。"""
     return _WS_RE.sub("", unicodedata.normalize("NFKC", s)).lower()
 
 
-def _common_len(a: str, b: str) -> int:
-    """最长公共子串长度。"""
+def common_len(a: str, b: str) -> int:
+    """最长公共子串长度（差异比对用）。"""
     return SequenceMatcher(None, a, b, autojunk=False).find_longest_match().size
 
 
 def match_selection(lines: list[Line], sel_text: str, min_common: int = 2) -> tuple[int, int, int] | None:
     """把选中文本定位到 (page, line_start, line_end)。"""
-    sel = _norm(sel_text)
+    sel = norm_text(sel_text)
     if not sel:
         return None
 
     cand: list[tuple[Line, int]] = []
     for l in lines:
-        t = _norm(l.text)
+        t = norm_text(l.text)
         if not t:
             continue
-        common = _common_len(t, sel)
+        common = common_len(t, sel)
         if common >= min_common:
             cand.append((l, common))
     if not cand:
@@ -49,10 +50,10 @@ def match_selection(lines: list[Line], sel_text: str, min_common: int = 2) -> tu
     by_line = {l.line: l for l in lines if l.page == page}
 
     ls = le = anchor.line
-    joined = _norm(anchor.text)
+    joined = norm_text(anchor.text)
 
     def coverage(txt: str) -> float:
-        return _common_len(txt, sel) / len(sel) if sel else 0.0
+        return common_len(txt, sel) / len(sel) if sel else 0.0
 
     best_cov = coverage(joined)
     while True:
@@ -61,7 +62,7 @@ def match_selection(lines: list[Line], sel_text: str, min_common: int = 2) -> tu
             n = by_line.get(nxt)
             if n is None:
                 continue
-            ntext = _norm(n.text)
+            ntext = norm_text(n.text)
             new_joined = ntext + joined if nxt < ls else joined + ntext
             c = coverage(new_joined)
             if c > best_cov + 1e-6:

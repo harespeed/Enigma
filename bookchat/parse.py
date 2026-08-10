@@ -88,6 +88,32 @@ def _pdf_lines_by_page(doc: fitz.Document) -> list[list[str]]:
         raw.append(page_lines)
     return raw
 
+_PAGE_NUM_RE = re.compile(r"第\s*(\d+)\s*页")
+_BARE_NUM_RE = re.compile(r"^\d{1,4}$")
+
+
+def _detect_page_offset(lines_by_page: list[list[str]]) -> tuple[int, set[tuple[int, str]]]:
+    """检测印刷页码与物理页序的偏移（前言/目录导致的书内页码 ≠ PDF 页序）。
+
+    每页取第一个像页码的行（『第N页』或纯数字），统计 (印刷 - 物理) 的众数；
+    覆盖 ≥70% 候选页且至少 3 页才采纳。返回 (offset, 页码行集合)。
+    """
+    cand: list[tuple[int, str, int]] = []  # (物理页, 文本, 印刷页码)
+    for pno, page_lines in enumerate(lines_by_page, start=1):
+        for text in page_lines:
+            t = text.strip()
+            m = _PAGE_NUM_RE.fullmatch(t) or _BARE_NUM_RE.fullmatch(t)
+            if m and int(m.group(1)) != pno:  # 与物理页一致时无偏移信号
+                cand.append((pno, t, int(m.group(1))))
+                break
+    if len(cand) < max(3, int(len(lines_by_page) * 0.6)):
+        return 0, set()
+    offsets: Counter = Counter(printed - phys for phys, _, printed in cand)
+    offset, count = offsets.most_common(1)[0]
+    if count < len(cand) * 0.7:
+        return 0, set()
+    return offset, {(phys, text) for phys, text, _ in cand}
+
 
 def parse_pdf(path: Path) -> tuple[list[Line], BookMeta]:
     path = Path(path)
@@ -97,27 +123,32 @@ def parse_pdf(path: Path) -> tuple[list[Line], BookMeta]:
     finally:
         doc.close()
 
+    offset, page_number_lines = _detect_page_offset(raw)
     noise = _repeated_texts(raw)
     lines: list[Line] = []
     for pno, page_lines in enumerate(raw, start=1):
         ln = 0
         for text in page_lines:
-            if text.strip() in noise:
+            t = text.strip()
+            if t in noise:
                 continue
+            if offset != 0 and (pno, t) in page_number_lines:
+                continue  # 印刷页码行已用于编号，不作为正文
             ln += 1
-            lines.append(Line(page=pno, line=ln, text=text))
+            lines.append(Line(page=pno + offset, line=ln, text=text))
 
     meta = BookMeta(
         title=path.stem,
         source=str(path),
         fmt="pdf",
-        total_pages=len(raw),
+        total_pages=len(raw) + offset,
         total_lines=len(lines),
-        page_map={p: p for p in range(1, len(raw) + 1)},
+        page_map={p + offset: p for p in range(1, len(raw) + 1)},
         conventions=[
-            "书内页码 = 物理页序（1 起）；印刷页码不同需在 page_map 补映射",
             "行号 = 页内文本行序（1 起）；空行不计（PDF 布局无空行标记）",
             "页眉/页脚按重复文本启发式过滤（≥3 页且 ≥70% 页出现）",
+            f"印刷页码偏移已自动检测：书内页码 = 物理页 + {offset}" if offset
+            else "书内页码 = 物理页序（1 起）",
         ],
     )
     return lines, meta

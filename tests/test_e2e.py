@@ -58,3 +58,12 @@ def test_semantic_recall_scoped_to_book(seeded):
     # 按书过滤：书 B 检索不到书 A 的内容
     hits_b = search_blocks(get_client(), vec, k=5, book_id="book-b")
     assert all("量子" not in b.text for b in hits_b)
+
+def test_delete_blocks_removes_book(seeded):
+    from bookchat.store import delete_blocks
+
+    client = get_client()
+    delete_blocks(client, "book-b")
+    # 删除后按书过滤检索不到（stats row_count 在 compaction 前不反映删除，故用检索断言）
+    assert search_blocks(client, seeded["embedder"].embed_query("钢琴"), k=5, book_id="book-b") == []
+    assert search_blocks(client, seeded["embedder"].embed_query("量子"), k=5, book_id="book-a")

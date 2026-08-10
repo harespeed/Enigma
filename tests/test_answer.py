@@ -1,4 +1,4 @@
-"""M4 回答生成测试：引用解析/校验、prompt 构建、演示模式闭环。"""
+"""M4 回答生成测试：引用解析/校验、prompt 构建、演示模式闭环、内容校验。"""
 from __future__ import annotations
 
 import numpy as np
@@ -8,7 +8,7 @@ from bookchat.answer import (
     Citation, FallbackLLM, LLMClient, answer_question, build_prompt, default_llm,
     extract_citations, validate_citations,
 )
-from bookchat.parse import Block, Line, parse_pdf
+from bookchat.parse import Line, parse_pdf
 from bookchat.retrieve import RetrievalResult, Retriever
 from bookchat.testing import make_test_pdf
 
@@ -24,6 +24,11 @@ def test_extract_citations_variants():
     text = "第3页第4-6行说明……第2页第7行单独出现……第5页整页提及……第 8 页 第 1~2 行"
     cites = extract_citations(text)
     assert _c(cites) == [(3, 4, 6), (2, 7, 7), (5, None, None), (8, 1, 2)]
+
+
+def test_extract_citations_fullwidth():
+    cites = extract_citations("第３页第４－６行说明，第２页第７行单独出现")
+    assert _c(cites) == [(3, 4, 6), (2, 7, 7)]
 
 
 def test_validate_citations_within_span():
@@ -52,6 +57,42 @@ def test_validate_rejects_page_level_in_anchored_mode():
     assert [c.valid for c in cites] == [True, False]
 
 
+# ---------------------------------------------------------------- 内容校验 ----
+
+def test_content_check_flags_wrong_line(tmp_path):
+    """行号对、内容错：引用行与回答前文无实质重叠 → invalid。"""
+    from bookchat.answer import validate_citations_with_content
+
+    pdf = make_test_pdf(tmp_path / "t.pdf")
+    lines, _ = parse_pdf(pdf)
+    answer = "这句话说的是苹果种植技术（第3页 第4行）"
+    out = validate_citations_with_content(
+        [Citation(3, 4, 4)], [(3, 4, 4)], False, answer, lines,
+    )
+    assert out[0].valid is False
+
+
+def test_content_check_keeps_matching_line(tmp_path):
+    from bookchat.answer import validate_citations_with_content
+
+    pdf = make_test_pdf(tmp_path / "t.pdf")
+    lines, _ = parse_pdf(pdf)
+    answer = "该句是量子相关的第四条表述（第3页 第4行）"
+    out = validate_citations_with_content(
+        [Citation(3, 4, 4)], [(3, 4, 4)], False, answer, lines,
+    )
+    assert out[0].valid is True
+
+
+def test_content_check_skips_when_no_lines():
+    from bookchat.answer import validate_citations_with_content
+
+    out = validate_citations_with_content(
+        [Citation(3, 4, 4)], [(3, 4, 4)], False, "任意回答（第3页 第4行）", None,
+    )
+    assert out[0].valid is True  # 无行数据时仅位置校验
+
+
 # ---------------------------------------------------------------- prompt ----
 
 def _direct_res():
@@ -60,6 +101,8 @@ def _direct_res():
 
 
 def _semantic_res():
+    from bookchat.parse import Block
+
     b = Block(1, 3, 3, 1, 8, "量子相关的第 4 条表述。")
     return RetrievalResult("semantic", "什么是量子", blocks=[b])
 
@@ -75,6 +118,12 @@ def test_build_prompt_semantic():
     assert "第X页 第Y-Z行" in system
     assert "禁止引用片段之外的内容" in system
     assert "[第3页 第1-8行]" in user
+
+
+def test_build_prompt_semantic_extra_context():
+    system, user = build_prompt(_semantic_res(), "测试书",
+                                extra_lines=[Line(1, 2, "上一轮讨论的行")])
+    assert "上一轮讨论" in user and "上一轮讨论的行" in user
 
 
 # ---------------------------------------------------------------- 闭环 ----
@@ -95,6 +144,8 @@ def test_fallback_direct_answer(retriever):
 
 
 def test_fallback_semantic_answer(retriever, monkeypatch):
+    from bookchat.parse import Block
+
     monkeypatch.setattr(
         "bookchat.retrieve.search_blocks",
         lambda *a, **k: [Block(1, 3, 3, 1, 8, "量子相关的第 4 条表述。")],

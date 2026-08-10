@@ -109,3 +109,9 @@ def search_blocks(
             )
         )
     return out
+
+
+def delete_blocks(client: MilvusClient, book_id: str) -> None:
+    """按书删除全部块（删书/覆盖重导时清理，防主键段复用冲突）。"""
+    client.delete(COLLECTION, filter=f'book_id == "{book_id}"')
+    client.flush(COLLECTION)

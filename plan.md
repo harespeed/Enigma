@@ -100,3 +100,23 @@
 - **保留**：手动提问（第X页第Y行直查 / 语义检索），Milvus collection 加 `book_id` 字段按书过滤，主键 = book_no×10⁶ + 块号
 
 架构影响：spec v0.1 的「单本书」「多书管理 out of scope」条款已过时，后续更新 spec v0.2 时同步修订。
+
+## 10. WebUI 设置板块（2026-08-10）
+
+- **模型配置 Tab**：运行时修改 LLM 模型 / base_url / API key / temperature，持久化到 `data/settings.json`（留空回退环境变量/本机 key 文件），保存即时生效；含连接测试
+- **API Tab**：OpenAI 兼容 HTTP API（`scripts/serve_api.py`，:8000）——`GET /v1/models`、`POST /v1/chat/completions`（可选 `book_id`，响应附 `citations`/`latency_ms` 扩展字段，stream 暂不支持）；Tab 内含文档与快速测试
+- API 与 UI 共用同一套设置（settings.json）与书库
+
+## 11. 设计缺陷修复（2026-08-10）
+
+| # | 缺陷 | 修复 |
+|---|---|---|
+| 1 | 书内页码恒等物理页，真书前言偏移必错页 | `parse.py` 自动检测印刷页码偏移（页脚『第N页』/裸数字众数，≥70% 页采纳），行重编号到书内页码，`page_map` 记录映射；页码行剔除 |
+| 2 | 整本书（2000 页）渲染进一个 iframe 必卡死 | `reader.py` 分页窗口渲染（当前页 ±1），UI 加 上一页/下一页/跳页 |
+| 3 | 引用校验仅位置校验，行号对内容错漏网 | `validate_citations_with_content`：引用前文与引用行文本做最长公共子串比对，占比 <10% 判 invalid |
+| 4 | 多轮对话假多轮 | 上一轮有效引用自动注入下一轮语义 prompt（`extra_lines`） |
+| 5 | 引用解析只认严格格式 | NFKC 归一化，兼容全角数字/破折号变体 |
+| 6 | 删书/重导流程缺失，book_no 复用冲突 | `scripts/delete_book.py`；入库幂等（同源重导覆盖，先删 Milvus 旧块）；`store.delete_blocks` |
+| 7 | API 无书列表、缓存无锁 | `/v1/books`；`threading.Lock` 保护 LLM/Retriever 缓存 |
+
+待真书验证：#8 分块粒度调参（block_size/overlap 扫描）、#9 行级向量（OQ-3）、评测集扩充——均需真实数据。

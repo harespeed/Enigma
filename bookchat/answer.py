@@ -7,22 +7,29 @@ LLM 抽象：
   引用全部锚定检索片段（可核对率恒 100%）。
   ollama 兜底 = BOOKCHAT_LLM_BASE_URL=http://localhost:11434/v1 即可，无需改代码。
 
-引用约定（FR-5）：「第X页 第Y-Z行」；校验：解析回答中的引用，与检索片段比对，
-不在片段范围内者标记 invalid（界面灰显/剔除）。直查行锚定模式下页级引用无效。
+引用约定（FR-5）：「第X页 第Y-Z行」。校验两级：
+1. 位置校验：引用区间 ⊆ 检索片段区间（直查行锚定模式下页级引用无效）；
+2. 内容校验（LLM 路径）：引用行文本与回答中引用前文需有实质字符重叠，
+   拦截「行号对、内容错」的引用。
+解析前做 NFKC 归一化，兼容全角数字（第３页）。
 """
 from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from .config import LLM_API_KEY_ENV, LLM_API_KEY_FILE, LLM_BASE_URL, LLM_MODEL
-from .parse import load_meta
+from .parse import Line, load_meta
 from .retrieve import RetrievalResult
+from .selection import common_len, norm_text
 
 CITE_RE = re.compile(
     r"第\s*(\d+)\s*页(?:\s*第\s*(\d+)\s*[~～\-–—至]\s*(\d+)\s*行|\s*第\s*(\d+)\s*行)?"
 )
+
+_CONTENT_THRESHOLD = 0.1  # 引用前文与引用行文本的最长公共子串占比下限
 
 
 @dataclass(frozen=True)
@@ -44,7 +51,7 @@ class Answer:
 
 def extract_citations(text: str) -> list[Citation]:
     out: list[Citation] = []
-    for m in CITE_RE.finditer(text):
+    for m in CITE_RE.finditer(unicodedata.normalize("NFKC", text)):
         page = int(m.group(1))
         if m.group(2) is not None:  # 区间
             out.append(Citation(page, int(m.group(2)), int(m.group(3))))
@@ -59,7 +66,7 @@ def validate_citations(
     citations: list[Citation], spans: list[tuple[int, int, int]],
     page_level_allowed: bool = False,
 ) -> list[Citation]:
-    """引用与检索片段比对：页行区间 ⊆ 某个片段区间 → 有效。
+    """位置校验：页行区间 ⊆ 某个片段区间 → 有效。
 
     ``spans`` = [(page, line_start, line_end), ...]。
     - 直查行锚定：spans = [(目标页, 目标行, 目标行)]，页级引用无效；
@@ -75,6 +82,36 @@ def validate_citations(
             for p, ls, le in spans
         )
         out.append(Citation(c.page, c.line_start, c.line_end, ok))
+    return out
+
+
+def validate_citations_with_content(
+    citations: list[Citation], spans: list[tuple[int, int, int]],
+    page_level_allowed: bool, answer_text: str, lines: list[Line] | None,
+) -> list[Citation]:
+    """位置校验 + 内容校验。
+
+    内容校验：引用前的回答片段（≤80 字）与引用行文本做最长公共子串比对，
+    占比过低 → invalid（拦截行号对、内容错）。``lines`` 为 None 时仅位置校验。
+    """
+    out = validate_citations(citations, spans, page_level_allowed)
+    if lines is None:
+        return out
+    norm_answer = norm_text(answer_text)
+    positions = [m.start() for m in CITE_RE.finditer(norm_answer)]
+    for i, c in enumerate(out):
+        if not c.valid or c.line_start is None:
+            continue
+        pos = positions[i] if i < len(positions) else 0
+        sent = norm_answer[max(0, pos - 80):pos]
+        cited = norm_text(" ".join(
+            l.text for l in lines
+            if l.page == c.page and c.line_start <= l.line <= c.line_end
+        ))
+        if len(sent) < 8 or not cited:
+            continue  # 片段过短不足以判定，保持位置校验结果
+        if common_len(sent, cited) / max(len(sent), len(cited)) < _CONTENT_THRESHOLD:
+            out[i] = Citation(c.page, c.line_start, c.line_end, False)
     return out
 
 
@@ -199,7 +236,7 @@ def _render_blocks(res: RetrievalResult) -> str:
     return "\n\n".join(lines)
 
 
-def build_prompt(res: RetrievalResult, title: str) -> tuple[str, str]:
+def build_prompt(res: RetrievalResult, title: str, extra_lines: list[Line] | None = None) -> tuple[str, str]:
     if res.kind == "direct":
         ctx = "\n".join(f"  {l.text}" for l in res.context)
         if res.span is not None:
@@ -234,8 +271,12 @@ def build_prompt(res: RetrievalResult, title: str) -> tuple[str, str]:
         f"你是《{title}》的阅读助手。你只依据给定的原文片段回答，禁止引用片段之外的内容。"
         "每个论断后必须附引用，格式统一为「第X页 第Y-Z行」。"
     )
+    extra = ""
+    if extra_lines:
+        prev = "\n".join(f"  [{l.page}页 {l.line}行] {l.text}" for l in extra_lines[:20])
+        extra = f"\n\n上一轮讨论涉及的原文（供延续话题，可引用）：\n{prev}"
     user = (
-        f"相关片段（每段含页行标注）：\n{_render_blocks(res)}\n\n"
+        f"相关片段（每段含页行标注）：\n{_render_blocks(res)}{extra}\n\n"
         f"问题：{res.query}\n请归纳回答，每个论断后附引用。"
     )
     return system, user
@@ -244,23 +285,27 @@ def build_prompt(res: RetrievalResult, title: str) -> tuple[str, str]:
 # ---------------------------------------------------------------- 编排 ----
 
 def answer_question(retriever, query: str, llm=None, title: str | None = None,
-                    query_vec=None) -> Answer:
+                    query_vec=None, extra_lines: list[Line] | None = None) -> Answer:
     """检索 → 生成 → 引用校验，返回最终回答。"""
     res = retriever.retrieve(query, query_vec)
     if title is None:
         title = load_meta().get("title", "本书")
     llm = llm or default_llm()
-    return answer_from_result(res, llm, title)
+    return answer_from_result(res, llm, title, lines=retriever.lines, extra_lines=extra_lines)
 
 
-def answer_from_result(res: RetrievalResult, llm, title: str) -> Answer:
+def answer_from_result(res: RetrievalResult, llm, title: str,
+                       lines: list[Line] | None = None,
+                       extra_lines: list[Line] | None = None) -> Answer:
     """生成 + 引用校验（供选区解释等已检索路径复用）。"""
     if res.kind == "error":
         return Answer(text=res.note or "无法回答", source="fallback")
     if isinstance(llm, FallbackLLM):
         return llm.answer(res, title)
     spans, page_ok = _anchor_for(res)
-    system, user = build_prompt(res, title)
+    system, user = build_prompt(res, title, extra_lines)
     text = llm.complete(system, user)
-    citations = validate_citations(extract_citations(text), spans, page_ok)
+    citations = validate_citations_with_content(
+        extract_citations(text), spans, page_ok, text, lines,
+    )
     return Answer(text=text, citations=citations, source="llm")
